@@ -1,0 +1,13 @@
+memory_limit = 512M
+upload_max_filesize = 512M
+post_max_size = 512M
+max_execution_time = 300
+opcache.enable = 1
+opcache.interned_strings_buffer = 16
+opcache.max_accelerated_files = 10000
+opcache.memory_consumption = 128
+opcache.save_comments = 1
+opcache.revalidate_freq = 1
+apc.enable_cli = 1
+session.save_handler = redis
+session.save_path = "tcp://10.10.20.10:6379?auth={{ nc_redis_password }}"

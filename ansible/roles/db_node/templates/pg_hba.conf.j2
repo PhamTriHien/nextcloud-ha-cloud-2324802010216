@@ -1,0 +1,6 @@
+local   all             postgres                                peer
+local   all             all                                     scram-sha-256
+host    {{ nc_db_name }} {{ nc_db_user }} 10.10.20.21/32        scram-sha-256
+host    {{ nc_db_name }} {{ nc_db_user }} 10.10.20.22/32        scram-sha-256
+host    all             all             127.0.0.1/32            scram-sha-256
+host    all             all             ::1/128                 scram-sha-256

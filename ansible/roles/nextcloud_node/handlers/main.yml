@@ -1,0 +1,15 @@
+---
+- name: Restart php-fpm
+  systemd:
+    name: php8.3-fpm
+    state: restarted
+
+- name: Reload nginx
+  systemd:
+    name: nginx
+    state: reloaded
+
+- name: Restart fail2ban
+  systemd:
+    name: fail2ban
+    state: restarted

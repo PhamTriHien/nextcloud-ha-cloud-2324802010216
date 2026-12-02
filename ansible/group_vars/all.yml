@@ -1,0 +1,14 @@
+---
+# Non-secret cluster variables (secrets are stored strictly in untracked group_vars/secrets.yml)
+nc_db_name: nextcloud_db
+nc_db_user: nc_app
+nc_admin_user: ncadmin
+backup_remote_host: 10.10.20.22
+backup_remote_user: ncbackup
+backup_dir: /var/backups/nextcloud-offsite
+
+# Phase 2 setup allows Tailscale CIDR + temporary OpenStack br-ex controller 172.24.4.1;
+# Phase 3 removes 172.24.4.1 so admin portals are accessible ONLY over Tailscale VPN (100.64.0.0/10).
+admin_allowed_cidrs:
+  - 100.64.0.0/10
+  - 172.24.4.1

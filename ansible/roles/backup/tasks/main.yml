@@ -1,0 +1,128 @@
+---
+- name: Create dedicated offsite backup user and directory on monitoring/backup receiver node
+  block:
+    - name: Create ncbackup user
+      user:
+        name: "{{ backup_remote_user }}"
+        shell: /bin/bash
+        home: /var/backups
+        create_home: yes
+
+    - name: Ensure offsite backup destination directory exists
+      file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: "{{ backup_remote_user }}"
+        group: "{{ backup_remote_user }}"
+        mode: "0750"
+
+    - name: Ensure ncbackup .ssh directory exists
+      file:
+        path: /var/backups/.ssh
+        state: directory
+        owner: "{{ backup_remote_user }}"
+        group: "{{ backup_remote_user }}"
+        mode: "0700"
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Configure backup SSH keypair and scripts on vps-db
+  block:
+    - name: Ensure /root/.ssh and staging/config-backup dirs exist
+      file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /root/.ssh, mode: "0700" }
+        - { path: /var/backups/staging, mode: "0700" }
+        - { path: /srv/nextcloud/config-backup, mode: "0700" }
+
+    - name: Generate dedicated backup ED25519 key on vps-db
+      command: ssh-keygen -t ed25519 -N "" -C "ncbackup@vps-db" -f /root/.ssh/id_backup_ed25519
+      args:
+        creates: /root/.ssh/id_backup_ed25519
+
+    - name: Read backup public key from vps-db
+      slurp:
+        src: /root/.ssh/id_backup_ed25519.pub
+      register: db_backup_pubkey
+
+    - name: Register backup public key on vps-nc2 ncbackup authorized_keys
+      lineinfile:
+        path: /var/backups/.ssh/authorized_keys
+        create: yes
+        owner: "{{ backup_remote_user }}"
+        group: "{{ backup_remote_user }}"
+        mode: "0600"
+        line: 'no-port-forwarding,no-X11-forwarding,no-agent-forwarding {{ db_backup_pubkey.content | b64decode | trim }}'
+      delegate_to: vps-nc2-2324802010216
+
+    - name: Read Nextcloud config.php from vps-nc1 via controller
+      slurp:
+        src: /var/www/nextcloud/config/config.php
+      register: nc_cfg_backup_slurp
+      no_log: true
+      delegate_to: vps-nc1-2324802010216
+
+    - name: Write Nextcloud config.php snapshot into vps-db backup mirror
+      copy:
+        dest: /srv/nextcloud/config-backup/config.php
+        content: "{{ nc_cfg_backup_slurp.content | b64decode }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Install backup-nextcloud.sh on vps-db
+      template:
+        src: backup-nextcloud.sh.j2
+        dest: /usr/local/sbin/backup-nextcloud.sh
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Install restore-nextcloud.sh on vps-db
+      template:
+        src: restore-nextcloud.sh.j2
+        dest: /usr/local/sbin/restore-nextcloud.sh
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Install systemd service and daily timer for automated Nextcloud offsite backup
+      copy:
+        dest: /etc/systemd/system/nextcloud-backup.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Daily Offsite Backup for Nextcloud PostgreSQL & Data
+          After=postgresql.service network-online.target
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/backup-nextcloud.sh
+
+    - name: Install nextcloud-backup.timer
+      copy:
+        dest: /etc/systemd/system/nextcloud-backup.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Run Nextcloud Offsite Backup Daily at 02:30
+
+          [Timer]
+          OnCalendar=*-*-* 02:30:00
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start nextcloud-backup.timer
+      systemd:
+        name: nextcloud-backup.timer
+        daemon_reload: yes
+        state: started
+        enabled: yes
+  when: inventory_hostname == 'vps-db-2324802010216'

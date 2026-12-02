@@ -1,0 +1,84 @@
+---
+- name: Wait for apt locks if unattended-upgrades is active on boot
+  shell: |
+    while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || fuser /var/lib/apt/lists/lock >/dev/null 2>&1; do
+      sleep 2
+    done
+  changed_when: false
+
+- name: Configure timezone Asia/Ho_Chi_Minh
+  timezone:
+    name: Asia/Ho_Chi_Minh
+
+- name: Update apt cache and apply safe OS security upgrades
+  apt:
+    update_cache: yes
+    upgrade: safe
+
+- name: Install base operational & security packages
+  apt:
+    pkg:
+      - curl
+      - wget
+      - iputils-ping
+      - acl
+      - cron
+      - unzip
+      - bzip2
+      - ca-certificates
+      - gnupg
+      - jq
+      - unattended-upgrades
+      - fail2ban
+      - ufw
+      - chrony
+      - net-tools
+
+- name: Enable unattended security upgrades
+  copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    mode: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+- name: Apply SSH key-only hardening
+  template:
+    src: 01-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/01-hardening.conf
+    mode: "0644"
+  notify: Restart ssh
+
+- name: Disable unused cloud print/avahi services if present
+  systemd:
+    name: "{{ item }}"
+    state: stopped
+    enabled: no
+  failed_when: false
+  loop:
+    - cups
+    - cups-browsed
+    - avahi-daemon
+
+- name: Configure Fail2ban sshd jail
+  copy:
+    dest: /etc/fail2ban/jail.d/sshd.local
+    mode: "0644"
+    content: |
+      [sshd]
+      enabled = true
+      port = ssh
+      backend = systemd
+      maxretry = 5
+      findtime = 10m
+      bantime = 1h
+  notify: Restart fail2ban
+
+- name: Ensure fail2ban and chrony are enabled and running
+  systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: yes
+  loop:
+    - fail2ban
+    - chrony

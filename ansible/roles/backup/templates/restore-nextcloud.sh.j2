@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="${1:---verify}"
+TARGET_TS="${2:-latest}"
+REMOTE="{{ backup_remote_user }}@{{ backup_remote_host }}"
+REMOTE_DIR="{{ backup_dir }}"
+SSH_OPTS="-i /root/.ssh/id_backup_ed25519 -o StrictHostKeyChecking=no -o BatchMode=yes"
+
+if [ "$TARGET_TS" = "latest" ]; then
+  TARGET_TS="$(ssh $SSH_OPTS "$REMOTE" "ls -1dt '$REMOTE_DIR'/20* | head -n 1 | xargs -r basename")"
+fi
+
+if [ -z "$TARGET_TS" ]; then
+  echo "ERROR: No backup found in $REMOTE:$REMOTE_DIR"
+  exit 1
+fi
+
+WORK="/tmp/nc_restore_${TARGET_TS}"
+rm -rf "$WORK"
+mkdir -p "$WORK/extracted"
+chmod 755 "$WORK"
+
+scp -q $SSH_OPTS "$REMOTE:$REMOTE_DIR/$TARGET_TS/"* "$WORK/"
+(cd "$WORK" && sha256sum -c SHA256SUMS)
+chmod 644 "$WORK/nextcloud_db.dump"
+
+tar -xzf "$WORK/nextcloud_data.tar.gz" -C "$WORK/extracted"
+FILE_COUNT="$(find "$WORK/extracted/data" -type f | wc -l)"
+
+VERIFY_DB="nextcloud_restore_verify"
+su - postgres -c "psql -c 'DROP DATABASE IF EXISTS \"$VERIFY_DB\";'" >/dev/null
+su - postgres -c "psql -c 'CREATE DATABASE \"$VERIFY_DB\" TEMPLATE template0 ENCODING '\''UTF8'\'';'" >/dev/null
+su - postgres -c "pg_restore --no-owner --no-acl -d '$VERIFY_DB' '$WORK/nextcloud_db.dump'"
+USER_COUNT="$(su - postgres -c "psql -tAc 'SELECT count(*) FROM oc_users;' '$VERIFY_DB'")"
+FILECACHE_COUNT="$(su - postgres -c "psql -tAc 'SELECT count(*) FROM oc_filecache;' '$VERIFY_DB'")"
+su - postgres -c "psql -c 'DROP DATABASE IF EXISTS \"$VERIFY_DB\";'" >/dev/null
+
+if [ "$MODE" = "--apply" ]; then
+  systemctl stop postgresql redis-server || true
+  rm -rf /srv/nextcloud/data.bak
+  mv /srv/nextcloud/data /srv/nextcloud/data.bak
+  mv "$WORK/extracted/data" /srv/nextcloud/data
+  chown -R www-data:www-data /srv/nextcloud/data
+  systemctl start postgresql
+  su - postgres -c "psql -c 'DROP DATABASE IF EXISTS \"{{ nc_db_name }}\";'"
+  su - postgres -c "psql -c 'CREATE DATABASE \"{{ nc_db_name }}\" WITH OWNER \"{{ nc_db_user }}\" TEMPLATE template0 ENCODING '\''UTF8'\'';'"
+  su - postgres -c "pg_restore -d '{{ nc_db_name }}' '$WORK/nextcloud_db.dump'"
+  systemctl start redis-server
+fi
+
+rm -rf "$WORK"
+echo "RESTORE_VERIFY_OK ts=$TARGET_TS oc_users=$USER_COUNT oc_filecache=$FILECACHE_COUNT restored_files=$FILE_COUNT"

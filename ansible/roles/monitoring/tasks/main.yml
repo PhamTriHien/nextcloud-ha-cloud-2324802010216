@@ -1,0 +1,96 @@
+---
+- name: Install Node.js 20 LTS and Uptime Kuma dependencies on vps-nc2
+  shell: |
+    if ! command -v node >/dev/null 2>&1 || ! node -v | grep -q '^v20\.'; then
+      curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+      apt-get install -y nodejs
+    fi
+    apt-get install -y git sqlite3 build-essential
+  args:
+    executable: /bin/bash
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Create dedicated system user uptimekuma
+  user:
+    name: uptimekuma
+    system: yes
+    shell: /usr/sbin/nologin
+    home: /var/lib/uptime-kuma
+    create_home: yes
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Ensure /opt/uptime-kuma directory exists and is owned by uptimekuma
+  file:
+    path: /opt/uptime-kuma
+    state: directory
+    owner: uptimekuma
+    group: uptimekuma
+    mode: "0755"
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Clone Uptime Kuma v1.23.16 if not installed
+  git:
+    repo: https://github.com/louislam/uptime-kuma.git
+    dest: /opt/uptime-kuma
+    version: 1.23.16
+    depth: 1
+  become_user: uptimekuma
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Install Uptime Kuma dependencies and build frontend dist
+  shell: npm run setup
+  args:
+    chdir: /opt/uptime-kuma
+    creates: /opt/uptime-kuma/dist/index.html
+  become_user: uptimekuma
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Create systemd service for Uptime Kuma bound strictly to 127.0.0.1:3001
+  copy:
+    dest: /etc/systemd/system/uptime-kuma.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Uptime Kuma Cloud Status Monitor (2324802010216)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=uptimekuma
+      Group=uptimekuma
+      WorkingDirectory=/opt/uptime-kuma
+      Environment=UPTIME_KUMA_HOST=127.0.0.1
+      Environment=UPTIME_KUMA_PORT=3001
+      Environment=NODE_ENV=production
+      Environment="NODE_OPTIONS=--dns-result-order=ipv4first --no-network-family-autoselection"
+      ExecStart=/usr/bin/node server/server.js
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+  notify: Restart uptime-kuma
+
+- name: Enable and start Uptime Kuma
+  systemd:
+    name: uptime-kuma
+    daemon_reload: yes
+    state: started
+    enabled: yes
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Deploy Nginx Split-Horizon vhost for status.phamtrihien.cloud
+  template:
+    src: nginx-status.conf.j2
+    dest: /etc/nginx/sites-available/status.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Enable status.conf Nginx vhost
+  file:
+    src: /etc/nginx/sites-available/status.conf
+    dest: /etc/nginx/sites-enabled/status.conf
+    state: link
+  notify: Reload nginx

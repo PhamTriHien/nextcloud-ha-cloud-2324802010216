@@ -1,0 +1,113 @@
+---
+- name: Install PostgreSQL 16, Redis 7, and NFSv4 server
+  apt:
+    update_cache: yes
+    pkg:
+      - postgresql
+      - postgresql-contrib
+      - redis-server
+      - nfs-kernel-server
+
+- name: Configure PostgreSQL listen_addresses strictly on isolated Data IP and localhost
+  lineinfile:
+    path: /etc/postgresql/16/main/postgresql.conf
+    regexp: '^#?listen_addresses\s*='
+    line: "listen_addresses = '10.10.20.10,localhost'"
+  notify: Restart postgresql
+
+- name: Configure PostgreSQL pg_hba.conf to allow app nodes only
+  template:
+    src: pg_hba.conf.j2
+    dest: /etc/postgresql/16/main/pg_hba.conf
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  notify: Restart postgresql
+
+- name: Ensure PostgreSQL is running
+  systemd:
+    name: postgresql
+    state: started
+    enabled: yes
+
+- name: Flush handlers before creating DB role and database
+  meta: flush_handlers
+
+- name: Create dedicated PostgreSQL role nc_app if absent
+  become_user: postgres
+  shell: |
+    psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='{{ nc_db_user }}'" | grep -q 1 || \
+      psql -c "CREATE ROLE \"{{ nc_db_user }}\" WITH LOGIN PASSWORD '{{ nc_db_password }}';"
+    psql -c "ALTER ROLE \"{{ nc_db_user }}\" WITH PASSWORD '{{ nc_db_password }}';"
+  no_log: true
+  changed_when: false
+
+- name: Create dedicated PostgreSQL database nextcloud_db if absent
+  become_user: postgres
+  shell: |
+    psql -tAc "SELECT 1 FROM pg_database WHERE datname='{{ nc_db_name }}'" | grep -q 1 || \
+      psql -c "CREATE DATABASE \"{{ nc_db_name }}\" WITH OWNER \"{{ nc_db_user }}\" TEMPLATE template0 ENCODING 'UTF8';"
+  changed_when: false
+
+- name: Configure Redis bind, protected-mode, password, and eviction policy
+  lineinfile:
+    path: /etc/redis/redis.conf
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+  no_log: true
+  loop:
+    - { regexp: '^bind\s+', line: 'bind 10.10.20.10 127.0.0.1' }
+    - { regexp: '^#?\s*protected-mode\s+', line: 'protected-mode yes' }
+    - { regexp: '^#?\s*requirepass\s+', line: 'requirepass {{ nc_redis_password }}' }
+    - { regexp: '^#?\s*maxmemory\s+', line: 'maxmemory 256mb' }
+    - { regexp: '^#?\s*maxmemory-policy\s+', line: 'maxmemory-policy allkeys-lru' }
+  notify: Restart redis
+
+- name: Ensure Redis is running
+  systemd:
+    name: redis-server
+    state: started
+    enabled: yes
+
+- name: Create shared Nextcloud data directory for NFSv4 export
+  file:
+    path: /srv/nextcloud/data
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0750"
+
+- name: Ensure /etc/nfs.conf.d directory exists
+  file:
+    path: /etc/nfs.conf.d
+    state: directory
+    mode: "0755"
+
+- name: Configure NFSv4-only daemon settings on TCP 2049
+  copy:
+    dest: /etc/nfs.conf.d/nextcloud-v4only.conf
+    mode: "0644"
+    content: |
+      [nfsd]
+      udp=n
+      tcp=y
+      vers3=n
+      vers4=y
+      vers4.0=y
+      vers4.1=y
+      vers4.2=y
+  notify: Restart nfs-server
+
+- name: Restrict /etc/exports strictly to Nextcloud service nodes
+  copy:
+    dest: /etc/exports
+    mode: "0644"
+    content: |
+      /srv/nextcloud/data 10.10.20.21(rw,sync,no_subtree_check,no_root_squash) 10.10.20.22(rw,sync,no_subtree_check,no_root_squash)
+  notify: Reload nfs-exports
+
+- name: Ensure NFS server is enabled and running
+  systemd:
+    name: nfs-kernel-server
+    state: started
+    enabled: yes

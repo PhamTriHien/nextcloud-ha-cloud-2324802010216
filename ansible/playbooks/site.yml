@@ -1,0 +1,40 @@
+---
+- name: Common security hardening across all cluster nodes
+  hosts: all
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - common
+
+- name: Deploy Data Zone node (PostgreSQL 16 + Redis 7 + NFSv4)
+  hosts: data_nodes
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - db_node
+
+- name: Deploy Nextcloud HA Service Nodes (Nginx Split-Horizon + PHP 8.3-FPM + Shared NFSv4)
+  hosts: service_nodes
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - nextcloud_node
+
+- name: Deploy Uptime Kuma monitoring & status.phamtrihien.cloud split-horizon
+  hosts: service_nodes
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - monitoring
+
+- name: Deploy Offsite Backup & Restore Verification Pipeline
+  hosts: data_nodes,monitoring_nodes
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - backup

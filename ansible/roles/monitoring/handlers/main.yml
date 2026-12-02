@@ -1,0 +1,10 @@
+---
+- name: Restart uptime-kuma
+  systemd:
+    name: uptime-kuma
+    state: restarted
+
+- name: Reload nginx
+  systemd:
+    name: nginx
+    state: reloaded

@@ -1,0 +1,290 @@
+---
+- name: Install Nginx, PHP 8.3 FPM, and NFSv4 client
+  apt:
+    update_cache: yes
+    pkg:
+      - nginx
+      - nfs-common
+      - openssl
+      - bzip2
+      - rsync
+      - php8.3-fpm
+      - php8.3-cli
+      - php8.3-pgsql
+      - php8.3-redis
+      - php8.3-apcu
+      - php8.3-gd
+      - php8.3-curl
+      - php8.3-xml
+      - php8.3-mbstring
+      - php8.3-zip
+      - php8.3-intl
+      - php8.3-bcmath
+      - php8.3-gmp
+      - php8.3-imagick
+
+- name: Ensure shared Nextcloud NFS mount point exists
+  file:
+    path: /mnt/nextcloud/data
+    state: directory
+    owner: www-data
+    group: www-data
+    mode: "0750"
+
+- name: Configure /etc/fstab and mount NFSv4 shared storage from vps-db
+  lineinfile:
+    path: /etc/fstab
+    regexp: '^10\.10\.20\.10:/srv/nextcloud/data\s+'
+    line: '10.10.20.10:/srv/nextcloud/data /mnt/nextcloud/data nfs4 _netdev,nfsvers=4.2,soft,timeo=50,retrans=2,noatime 0 0'
+  register: fstab_edit
+
+- name: Mount /mnt/nextcloud/data
+  shell: mountpoint -q /mnt/nextcloud/data || mount /mnt/nextcloud/data
+  changed_when: false
+
+- name: Configure PHP 8.3 FPM tuning and Redis session sharing
+  template:
+    src: php-nextcloud.ini.j2
+    dest: /etc/php/8.3/fpm/conf.d/99-nextcloud.ini
+    mode: "0644"
+  notify: Restart php-fpm
+
+- name: Set APCu CLI enabled for occ commands
+  copy:
+    dest: /etc/php/8.3/cli/conf.d/99-apcu-cli.ini
+    mode: "0644"
+    content: |
+      apc.enable_cli=1
+      memory_limit=512M
+
+- name: Tune PHP-FPM www pool limits for 1.5GB VM footprint
+  lineinfile:
+    path: /etc/php/8.3/fpm/pool.d/www.conf
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+  loop:
+    - { regexp: '^;?clear_env\s*=', line: 'clear_env = no' }
+    - { regexp: '^;?pm\.max_children\s*=', line: 'pm.max_children = 16' }
+    - { regexp: '^;?pm\.start_servers\s*=', line: 'pm.start_servers = 3' }
+    - { regexp: '^;?pm\.min_spare_servers\s*=', line: 'pm.min_spare_servers = 2' }
+    - { regexp: '^;?pm\.max_spare_servers\s*=', line: 'pm.max_spare_servers = 6' }
+  notify: Restart php-fpm
+
+- name: Create Nextcloud log directory and SSL cert directory for VPN admin listener
+  file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /var/log/nextcloud, owner: www-data, group: www-data, mode: "0750" }
+    - { path: /etc/nginx/ssl, owner: root, group: root, mode: "0700" }
+
+- name: Generate internal self-signed TLS certificate for VPN admin ports 8443/8444
+  command: >
+    openssl req -x509 -nodes -newkey rsa:2048 -days 365
+    -keyout /etc/nginx/ssl/vpn-admin.key
+    -out /etc/nginx/ssl/vpn-admin.crt
+    -subj "/CN=admin.phamtrihien.cloud/O=CloudLab-2324802010216"
+  args:
+    creates: /etc/nginx/ssl/vpn-admin.crt
+
+- name: Check if Nextcloud is already unpacked on target node
+  stat:
+    path: /var/www/nextcloud/occ
+  register: nc_occ_stat
+
+- name: Download Nextcloud tarball once on Ansible controller
+  get_url:
+    url: https://download.nextcloud.com/server/releases/latest.tar.bz2
+    dest: /var/tmp/nextcloud-latest.tar.bz2
+    mode: "0644"
+  delegate_to: localhost
+  run_once: true
+  become: false
+  when: not nc_occ_stat.stat.exists
+
+- name: Unpack Nextcloud tarball cleanly onto both service nodes
+  unarchive:
+    src: /var/tmp/nextcloud-latest.tar.bz2
+    dest: /var/www/
+    owner: www-data
+    group: www-data
+  when: not nc_occ_stat.stat.exists
+
+- name: Check whether Nextcloud config.php already exists on vps-nc1
+  stat:
+    path: /var/www/nextcloud/config/config.php
+  register: nc_cfg_nc1
+  when: inventory_hostname == 'vps-nc1-2324802010216'
+
+- name: Run occ maintenance:install on vps-nc1 against isolated PostgreSQL and NFS
+  become_user: www-data
+  shell: |
+    php /var/www/nextcloud/occ maintenance:install \
+      --database pgsql \
+      --database-name "{{ nc_db_name }}" \
+      --database-host 10.10.20.10 \
+      --database-user "{{ nc_db_user }}" \
+      --database-pass "{{ nc_db_password }}" \
+      --admin-user "{{ nc_admin_user }}" \
+      --admin-pass "{{ nc_admin_password }}" \
+      --data-dir /mnt/nextcloud/data
+  no_log: true
+  when: inventory_hostname == 'vps-nc1-2324802010216' and not nc_cfg_nc1.stat.exists
+
+- name: Configure shared Redis, APCu, trusted domains, proxies, and logging via occ on vps-nc1
+  become_user: www-data
+  shell: |
+    set -e
+    sed -i "/'memcache\./d" /var/www/nextcloud/config/config.php
+    OCC="php /var/www/nextcloud/occ"
+    $OCC config:system:set trusted_domains 0 --value="{{ nc_domain }}"
+    $OCC config:system:set trusted_domains 1 --value="192.168.100.21"
+    $OCC config:system:set trusted_domains 2 --value="192.168.100.22"
+    $OCC config:system:set trusted_domains 3 --value="172.24.4.165"
+    $OCC config:system:set trusted_domains 4 --value="172.24.4.135"
+    $OCC config:system:set trusted_domains 5 --value="127.0.0.1"
+    $OCC config:system:set trusted_domains 6 --value="localhost"
+    $OCC config:system:set trusted_proxies 0 --value="127.0.0.1"
+    $OCC config:system:set trusted_proxies 1 --value="172.24.4.1"
+    $OCC config:system:set trusted_proxies 2 --value="192.168.100.1"
+    $OCC config:system:set trusted_proxies 3 --value="10.10.20.0/24"
+    $OCC config:system:set forwarded_for_headers 0 --value="HTTP_CF_CONNECTING_IP"
+    $OCC config:system:set forwarded_for_headers 1 --value="HTTP_X_FORWARDED_FOR"
+    $OCC config:system:set redis host --value="10.10.20.10"
+    $OCC config:system:set redis port --value=6379 --type=integer
+    $OCC config:system:set redis password --value="{{ nc_redis_password }}"
+    $OCC config:system:set logfile --value="/var/log/nextcloud/nextcloud.log"
+    $OCC config:system:set loglevel --value=2 --type=integer
+    $OCC config:system:set default_phone_region --value="VN"
+    $OCC config:system:set overwrite.cli.url --value="https://{{ nc_domain }}"
+    $OCC config:system:set overwriteprotocol --value="https"
+    $OCC config:system:set memcache.local --value='\OC\Memcache\APCu'
+    $OCC config:system:set memcache.distributed --value='\OC\Memcache\Redis'
+    $OCC config:system:set memcache.locking --value='\OC\Memcache\Redis'
+    $OCC background:cron
+  no_log: true
+  when: inventory_hostname == 'vps-nc1-2324802010216'
+  changed_when: false
+
+- name: Ensure www-data owns Nextcloud log file before reading logs
+  file:
+    path: /var/log/nextcloud/nextcloud.log
+    state: touch
+    owner: www-data
+    group: www-data
+    mode: "0640"
+
+- name: Read Nextcloud config.php from vps-nc1
+  slurp:
+    src: /var/www/nextcloud/config/config.php
+  register: nc_cfg_slurp
+  no_log: true
+  when: inventory_hostname == 'vps-nc1-2324802010216'
+
+- name: Apply identical Nextcloud config.php on vps-nc2
+  copy:
+    dest: /var/www/nextcloud/config/config.php
+    content: "{{ hostvars['vps-nc1-2324802010216'].nc_cfg_slurp.content | b64decode }}"
+    owner: www-data
+    group: www-data
+    mode: "0640"
+  no_log: true
+  when: inventory_hostname == 'vps-nc2-2324802010216'
+
+- name: Deploy Nginx Split-Horizon configuration for Nextcloud (Public 8080, VPN Admin 8443)
+  template:
+    src: nginx-nextcloud.conf.j2
+    dest: /etc/nginx/sites-available/nextcloud.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Disable default Nginx site and enable nextcloud.conf
+  file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Reload nginx
+
+- name: Enable nextcloud.conf symlink
+  file:
+    src: /etc/nginx/sites-available/nextcloud.conf
+    dest: /etc/nginx/sites-enabled/nextcloud.conf
+    state: link
+  notify: Reload nginx
+
+- name: Configure Fail2ban filter for Nextcloud login failures
+  copy:
+    src: fail2ban-nextcloud.conf
+    dest: /etc/fail2ban/filter.d/nextcloud.conf
+    mode: "0644"
+  notify: Restart fail2ban
+
+- name: Configure Fail2ban jail for Nextcloud
+  copy:
+    dest: /etc/fail2ban/jail.d/nextcloud.local
+    mode: "0644"
+    content: |
+      [nextcloud]
+      enabled = true
+      backend = auto
+      port = 8080,8443
+      protocol = tcp
+      filter = nextcloud
+      logpath = /var/log/nextcloud/nextcloud.log
+      maxretry = 5
+      findtime = 10m
+      bantime = 1h
+  notify: Restart fail2ban
+
+- name: Configure Nextcloud cron job for www-data every 5 minutes on vps-nc1
+  cron:
+    name: "Nextcloud background cron"
+    user: www-data
+    minute: "*/5"
+    job: "/usr/bin/php -f /var/www/nextcloud/cron.php >/dev/null 2>&1"
+  when: inventory_hostname == 'vps-nc1-2324802010216'
+
+- name: Ensure PHP-FPM, Nginx, and Fail2ban are active and enabled
+  systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: yes
+  loop:
+    - php8.3-fpm
+    - nginx
+    - fail2ban
+
+- name: Flush handlers before provisioning Nextcloud users and 2FA
+  meta: flush_handlers
+
+- name: Enable twofactor_totp and provision 12 non-admin accounts with quotas + admin 2FA
+  become_user: www-data
+  shell: |
+    set -e
+    OCC="php /var/www/nextcloud/occ"
+    $OCC app:install twofactor_totp >/dev/null 2>&1 || $OCC app:enable twofactor_totp || true
+
+    ensure_user() {
+      local u="$1" dname="$2" quota="$3" grp="$4"
+      if ! $OCC user:info "$u" >/dev/null 2>&1; then
+        OC_PASS="{{ nc_demo_user_password }}" $OCC user:add --password-from-env --display-name="$dname" "$u"
+      fi
+      $OCC user:setting "$u" files quota "$quota"
+      if [ -n "$grp" ]; then
+        $OCC group:add "$grp" >/dev/null 2>&1 || true
+        $OCC group:adduser "$grp" "$u" >/dev/null 2>&1 || true
+      fi
+    }
+
+    ensure_user "giangvien" "Giang Vien Danh Gia" "2 GB" "Reviewers"
+    ensure_user "hien2324802010216" "Pham Tri Hien" "2 GB" "Students"
+    for i in $(seq -w 1 10); do
+      ensure_user "sv$i" "Sinh Vien $i" "1 GB" "Students"
+    done
+
+    $OCC twofactorauth:enforce --on --group admin >/dev/null 2>&1 || true
+  no_log: true
+  when: inventory_hostname == 'vps-nc1-2324802010216'
+  changed_when: false
