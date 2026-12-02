@@ -1,0 +1,22 @@
+[[local|localrc]]
+ADMIN_PASSWORD=CHANGE_ME_OS_ADMIN_PASSWORD
+DATABASE_PASSWORD=CHANGE_ME_OS_DB_PASSWORD
+RABBIT_PASSWORD=CHANGE_ME_OS_RABBIT_PASSWORD
+SERVICE_PASSWORD=CHANGE_ME_OS_SERVICE_PASSWORD
+
+HOST_IP=192.168.40.50
+FLOATING_RANGE=172.24.4.0/24
+PUBLIC_NETWORK_GATEWAY=172.24.4.1
+FIXED_RANGE=10.0.0.0/24
+Q_FLOATING_ALLOCATION_POOL=start=172.24.4.100,end=172.24.4.200
+
+LIBVIRT_TYPE=kvm
+API_WORKERS=1
+
+# Core IaaS stack only (Keystone, Glance, Placement, Nova, Neutron OVN, Horizon)
+disable_service cinder c-api c-sch c-vol
+disable_service s-proxy s-object s-container s-account
+disable_service tempest
+
+LOGFILE=$DEST/logs/stack.sh.log
+LOGDAYS=2

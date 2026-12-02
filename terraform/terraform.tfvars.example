@@ -1,0 +1,8 @@
+os_auth_url             = "http://192.168.40.50/identity/v3"
+os_project_name         = "admin"
+os_username             = "admin"
+os_password             = "CHANGE_ME_OS_ADMIN_PASSWORD"
+os_region_name          = "RegionOne"
+ssh_public_key            = "ssh-ed25519 AAAA... user@host"
+controller_ssh_public_key = "ssh-ed25519 AAAA... ops@openstack"
+enable_bootstrap_access   = true
