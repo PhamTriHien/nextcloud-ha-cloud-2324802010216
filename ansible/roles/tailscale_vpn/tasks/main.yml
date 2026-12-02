@@ -1,0 +1,75 @@
+---
+- name: Install Tailscale via official apt repository
+  shell: |
+    set -euo pipefail
+    if ! command -v tailscale >/dev/null 2>&1; then
+      mkdir -p --mode=0755 /usr/share/keyrings
+      curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg \
+        -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+      curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list \
+        -o /etc/apt/sources.list.d/tailscale.list
+      apt-get update -qq
+      apt-get install -y tailscale
+    fi
+  args:
+    executable: /bin/bash
+
+- name: Ensure tailscaled service is enabled and running
+  systemd:
+    name: tailscaled
+    state: started
+    enabled: yes
+
+- name: Check current Tailscale IPv4 status
+  command: tailscale ip -4
+  register: ts_ip_before
+  failed_when: false
+  changed_when: false
+
+- name: Join Tailscale VPN mesh with ephemeral/reusable auth key
+  command: >
+    tailscale up
+    --authkey={{ tailscale_authkey }}
+    --hostname={{ inventory_hostname }}
+    --accept-dns=false
+    --ssh=false
+  no_log: true
+  when: ts_ip_before.rc != 0 or (ts_ip_before.stdout | trim) == ""
+
+- name: Wait for Tailscale IPv4 assignment
+  command: tailscale ip -4
+  register: ts_ip_after
+  retries: 15
+  delay: 2
+  until: ts_ip_after.rc == 0 and (ts_ip_after.stdout | trim) is match('^100\.')
+  changed_when: false
+
+- name: Store Tailscale IPv4 fact on each host
+  set_fact:
+    tailscale_ipv4: "{{ ts_ip_after.stdout | trim }}"
+
+- name: Register Service Node Tailscale IPs into Nextcloud trusted_domains on vps-nc1
+  become_user: www-data
+  shell: |
+    OCC="php /var/www/nextcloud/occ"
+    $OCC config:system:set trusted_domains 7 --value="{{ hostvars['vps-nc1-2324802010216'].tailscale_ipv4 }}"
+    $OCC config:system:set trusted_domains 8 --value="{{ hostvars['vps-nc2-2324802010216'].tailscale_ipv4 }}"
+  when: inventory_hostname == 'vps-nc1-2324802010216'
+  changed_when: false
+
+- name: Slurp updated Nextcloud config.php from vps-nc1
+  slurp:
+    src: /var/www/nextcloud/config/config.php
+  register: nc_cfg_ts_slurp
+  no_log: true
+  when: inventory_hostname == 'vps-nc1-2324802010216'
+
+- name: Sync updated Nextcloud config.php to vps-nc2
+  copy:
+    dest: /var/www/nextcloud/config/config.php
+    content: "{{ hostvars['vps-nc1-2324802010216'].nc_cfg_ts_slurp.content | b64decode }}"
+    owner: www-data
+    group: www-data
+    mode: "0640"
+  no_log: true
+  when: inventory_hostname == 'vps-nc2-2324802010216'

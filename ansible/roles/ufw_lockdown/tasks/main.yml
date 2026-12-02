@@ -1,0 +1,68 @@
+---
+- name: Verify Tailscale VPN interface is active before enforcing UFW lockdown
+  command: tailscale ip -4
+  register: ufw_ts_check
+  changed_when: false
+  failed_when: ufw_ts_check.rc != 0 or (ufw_ts_check.stdout | trim) is not match('^100\.')
+
+- name: Enforce VPN-only Nginx admin allowlist (100.64.0.0/10) on service nodes
+  template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0644"
+  vars:
+    admin_allowed_cidrs:
+      - 100.64.0.0/10
+  loop:
+    - { src: "../../nextcloud_node/templates/nginx-nextcloud.conf.j2", dest: "/etc/nginx/sites-available/nextcloud.conf" }
+    - { src: "../../monitoring/templates/nginx-status.conf.j2", dest: "/etc/nginx/sites-available/status.conf" }
+  when: inventory_hostname in groups['service_nodes']
+  notify: Reload nginx
+
+- name: Reset and configure UFW default deny incoming / allow outgoing policy
+  shell: |
+    set -euo pipefail
+    ufw --force reset
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw logging on
+
+    # Tailscale WireGuard UDP transport
+    ufw allow 41641/udp comment 'Tailscale WireGuard'
+
+    # SSH strictly over Tailscale VPN mesh (100.64.0.0/10)
+    ufw allow in on tailscale0 from 100.64.0.0/10 to any port 22 proto tcp comment 'SSH VPN-only'
+  args:
+    executable: /bin/bash
+
+- name: Apply Service Node Layer-2 UFW rules (Admin VPN-only + internal Data Zone HA)
+  shell: |
+    set -euo pipefail
+    ufw allow in on tailscale0 from 100.64.0.0/10 to any port 8443 proto tcp comment 'Nextcloud Admin VPN-only'
+    {% if inventory_hostname == 'vps-nc1-2324802010216' %}
+    ufw allow from 10.10.20.22 to any port 8080 proto tcp comment 'Uptime Kuma healthcheck from vps-nc2'
+    {% endif %}
+    {% if inventory_hostname == 'vps-nc2-2324802010216' %}
+    ufw allow in on tailscale0 from 100.64.0.0/10 to any port 8444 proto tcp comment 'Uptime Kuma Admin VPN-only'
+    ufw allow from 10.10.20.21 to any port 8082 proto tcp comment 'Status proxy from vps-nc1'
+    ufw allow from 10.10.20.10 to any port 22 proto tcp comment 'Offsite backup push from vps-db'
+    {% endif %}
+  args:
+    executable: /bin/bash
+  when: inventory_hostname in groups['service_nodes']
+
+- name: Apply Data Node Layer-2 UFW rules (PostgreSQL, Redis, NFSv4 strictly from service nodes)
+  shell: |
+    set -euo pipefail
+    for src_ip in 10.10.20.21 10.10.20.22; do
+      ufw allow from "$src_ip" to any port 5432 proto tcp comment 'PostgreSQL from app node'
+      ufw allow from "$src_ip" to any port 6379 proto tcp comment 'Redis from app node'
+      ufw allow from "$src_ip" to any port 2049 proto tcp comment 'NFSv4 from app node'
+    done
+  args:
+    executable: /bin/bash
+  when: inventory_hostname in groups['data_nodes']
+
+- name: Enable UFW Layer-2 host firewall
+  command: ufw --force enable
+  changed_when: false

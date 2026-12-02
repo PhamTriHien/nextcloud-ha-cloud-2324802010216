@@ -1,0 +1,32 @@
+---
+- name: Join Tailscale VPN mesh across all cluster nodes
+  hosts: all
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - tailscale_vpn
+
+- name: Deploy Active-Active Cloudflare Tunnel HA on both Service Nodes
+  hosts: service_nodes
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - cloudflare_ha
+
+- name: Enforce Layer-2 UFW lockdown on Data Zone first
+  hosts: data_nodes
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - ufw_lockdown
+
+- name: Enforce Layer-2 UFW and Nginx VPN-only lockdown on Service Zone
+  hosts: service_nodes
+  become: yes
+  vars_files:
+    - ../group_vars/secrets.yml
+  roles:
+    - ufw_lockdown
